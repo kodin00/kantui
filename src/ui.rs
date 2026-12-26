@@ -1,5 +1,6 @@
 use crate::{
     app::{App, Mode},
+    fire::flames,
     model::{project_from_title, title_body, Column, Rgb},
 };
 use ratatui::{
@@ -71,12 +72,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             regions[0],
         ),
         None => frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("░▒▓ ", Style::default().fg(SLATE)),
-                Span::styled("𝕶𝕬𝕹𝕿𝖀𝕴", Style::default().fg(BONE).bold()),
-                Span::styled(" ▓▒░", Style::default().fg(SLATE)),
-            ]))
-            .alignment(Alignment::Center),
+            Paragraph::new(small_banner(area.width as usize, app.tick))
+                .alignment(Alignment::Center),
             regions[0],
         ),
     }
@@ -125,6 +122,8 @@ const TITLE_SMALL: &[&str] = &[
 ];
 
 const TITLE_PAD: usize = 2;
+/// Columns of fire on each side of the one-line title.
+const SMALL_FIRE: usize = 6;
 
 fn title_width(title: &[&str]) -> usize {
     title.iter().map(|row| row.width()).max().unwrap_or(0)
@@ -145,36 +144,6 @@ fn pick_title(area: Rect) -> Option<&'static [&'static str]> {
         .map(|(title, _)| title)
 }
 
-fn cap_row(row: usize, rows: usize) -> &'static str {
-    match row {
-        r if r == 0 || r == rows - 1 => " ░▒▓█═",
-        r if r == 1 || r == rows - 2 => "((◉))─",
-        2 => "  ┃ ╭─",
-        r if r == rows - 3 => "  ┃ ╰─",
-        _ => "  ┃ │ ",
-    }
-}
-
-fn spine_row(row: usize, rows: usize) -> &'static str {
-    match row {
-        0 => "═╤═══╤══",
-        r if r == rows - 1 => "═╧═══╧══",
-        r if r == 1 || r == rows - 2 => "╢▓╟─╢▓╟─",
-        r if r % 2 == 0 => "╲│╱ ╲│╱ ",
-        _ => "╱│╲ ╱│╲ ",
-    }
-}
-
-fn cord(row: usize, rows: usize) -> char {
-    if row == 0 || row == rows - 1 {
-        '═'
-    } else if row == 1 || row == rows - 2 {
-        '─'
-    } else {
-        ' '
-    }
-}
-
 fn lerp(from: Color, to: Color, t: f32) -> Color {
     match (from, to) {
         (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
@@ -185,82 +154,78 @@ fn lerp(from: Color, to: Color, t: f32) -> Color {
     }
 }
 
+// Seeds, so the two fires are not each other's mirror image.
+const LEFT_FIRE: u64 = 1;
+const RIGHT_FIRE: u64 = 2;
+
 fn banner(width: usize, title: &[&str], tick: u64) -> Vec<Line<'static>> {
     let rows = title.len() + 2;
     let inner_width = title_width(title) + TITLE_PAD * 2;
-    let pad = " ".repeat(TITLE_PAD);
-    let mut center: Vec<String> = Vec::with_capacity(rows);
-    center.push(format!("╦{}╦", "═".repeat(inner_width)));
-    for glyph in title {
-        let fill = " ".repeat(title_width(title) - glyph.width());
-        center.push(format!("║{pad}{glyph}{fill}{pad}║"));
-    }
     let subtitle = "╡ biomechanical task ledger ╞";
     let fill = inner_width.saturating_sub(subtitle.width());
-    center.push(format!(
-        "╩{}{}{}╩",
+    let top = format!("╔{}╗", "═".repeat(inner_width));
+    let bottom = format!(
+        "╚{}{}{}╝",
         "═".repeat(fill / 2),
         subtitle,
         "═".repeat(fill - fill / 2)
-    ));
+    );
 
-    let center_width = pod_width(title);
-    let side = width.saturating_sub(center_width) / 2;
-    let right_side = width.saturating_sub(center_width) - side;
-    let cap_width = cap_row(0, rows).chars().count();
-
-    let title_rows = title.len();
-    let center_x = width as f32 / 2.0;
-    (0..rows)
-        .map(|row| {
-            let left = if side >= cap_width + 4 {
-                let spine_width = side - cap_width;
-                let period: Vec<char> = spine_row(row, rows).chars().collect();
-                let whole = spine_width / period.len() * period.len();
-                let spine: String = std::iter::repeat_n(cord(row, rows), spine_width - whole)
-                    .chain(period.iter().copied().cycle().take(whole))
-                    .collect();
-                format!("{}{}", cap_row(row, rows), spine)
+    let side = width.saturating_sub(pod_width(title));
+    let left = flames(side / 2, rows, tick, LEFT_FIRE);
+    let right = flames(side - side / 2, rows, tick, RIGHT_FIRE);
+    left.into_iter()
+        .zip(right)
+        .enumerate()
+        .map(|(row, (mut cells, right))| {
+            if row == 0 {
+                cells.extend(ornament_cells(&top));
+            } else if row == rows - 1 {
+                cells.extend(ornament_cells(&bottom));
             } else {
-                " ".repeat(side)
-            };
-            let mut right = mirror(&left);
-            if right_side > side {
-                let has_spine = side >= cap_width + 4;
-                right.insert(0, if has_spine { cord(row, rows) } else { ' ' });
+                cells.extend(title_cells(title, row - 1, tick));
             }
-
-            let mut cells: Vec<(char, Color)> = Vec::with_capacity(width);
-            let mut x = 0usize;
-            let push_ornament = |text: &str, cells: &mut Vec<(char, Color)>, x: &mut usize| {
-                for ch in text.chars() {
-                    let distance = (*x as f32 + 0.5 - center_x).abs();
-                    cells.push((ch, living_color(ch, row, rows, distance, tick)));
-                    *x += 1;
-                }
-            };
-            push_ornament(&left, &mut cells, &mut x);
-            if row == 0 || row == rows - 1 {
-                push_ornament(&center[row], &mut cells, &mut x);
-            } else {
-                let chars: Vec<char> = center[row].chars().collect();
-                let t = (row - 1) as f32 / (title_rows.max(2) - 1) as f32;
-                let shade = lerp(BONE, ASH, t * t);
-                let last = chars.len() - 1;
-                for (column, ch) in chars.into_iter().enumerate() {
-                    let color = if column == 0 || column == last {
-                        ASH
-                    } else {
-                        glint(shade, column, row - 1, tick)
-                    };
-                    cells.push((ch, color));
-                    x += 1;
-                }
-            }
-            push_ornament(&right, &mut cells, &mut x);
-            Line::from(group_cells(cells, Modifier::BOLD))
+            cells.extend(right);
+            Line::from(group_cells(cells))
         })
         .collect()
+}
+
+/// One row of the title between its frame posts, fading towards the bottom.
+fn title_cells(title: &[&str], row: usize, tick: u64) -> Vec<(char, Style)> {
+    let t = row as f32 / (title.len().max(2) - 1) as f32;
+    let shade = lerp(BONE, ASH, t * t);
+    let width = pod_width(title);
+    let mut glyphs = title[row].chars();
+    (0..width)
+        .map(|column| {
+            let (ch, color) = if column == 0 || column == width - 1 {
+                ('║', ASH)
+            } else if column <= TITLE_PAD {
+                (' ', shade)
+            } else {
+                (
+                    glyphs.next().unwrap_or(' '),
+                    glint(shade, column, row, tick),
+                )
+            };
+            (ch, Style::default().fg(color).bold())
+        })
+        .collect()
+}
+
+/// The title on a single line, for terminals too small for the big one.
+fn small_banner(width: usize, tick: u64) -> Line<'static> {
+    let title = " 𝕶𝕬𝕹𝕿𝖀𝕴 ";
+    let side = (width.saturating_sub(title.width()) / 2).min(SMALL_FIRE);
+    let mut spans = Vec::new();
+    for (seed, text) in [(LEFT_FIRE, title), (RIGHT_FIRE, "")] {
+        for cells in flames(side, 1, tick, seed) {
+            spans.extend(group_cells(cells));
+        }
+        spans.push(Span::styled(text, Style::default().fg(BONE).bold()));
+    }
+    Line::from(spans)
 }
 
 /// A diagonal highlight that sweeps across the title every few seconds.
@@ -272,122 +237,30 @@ fn glint(base: Color, column: usize, row: usize, tick: u64) -> Color {
     lerp(base, Color::Rgb(255, 250, 236), strength)
 }
 
-/// Colours for the biomechanical spine: vertebrae pulse, ichor drips through the
-/// hoses towards the title, and the valves beat like a heart.
-fn living_color(ch: char, row: usize, rows: usize, distance: f32, tick: u64) -> Color {
-    let t = tick as f32;
-    match ch {
-        '◉' => {
-            let beat = tick % 140;
-            if beat < 3 || (7..10).contains(&beat) {
-                Color::Rgb(196, 236, 150)
-            } else {
-                Color::Rgb(78, 104, 56)
-            }
+/// Merges neighbouring cells of the same style into spans.
+fn group_cells(cells: impl IntoIterator<Item = (char, Style)>) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (ch, style) in cells {
+        match spans.last_mut() {
+            Some(span) if span.style == style => span.content.to_mut().push(ch),
+            _ => spans.push(Span::styled(ch.to_string(), style)),
         }
-        '▓' => {
-            let wave = ((distance * 0.32 + t * 0.025).sin() + 1.0) / 2.0;
-            lerp(Color::Rgb(84, 81, 72), ICHOR, wave.powi(4))
-        }
-        '─' if row == 1 || row == rows - 2 => {
-            if (distance as u64 + tick / 12).is_multiple_of(13) {
-                ICHOR
-            } else {
-                SLATE
-            }
-        }
-        _ => ornament_color(ch),
-    }
-}
-
-fn group_cells(cells: Vec<(char, Color)>, modifier: Modifier) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut current = String::new();
-    let mut current_color: Option<Color> = None;
-    for (ch, color) in cells {
-        if current_color != Some(color) && !current.is_empty() {
-            spans.push(Span::styled(
-                std::mem::take(&mut current),
-                Style::default()
-                    .fg(current_color.unwrap_or(SLATE))
-                    .add_modifier(modifier),
-            ));
-        }
-        current_color = Some(color);
-        current.push(ch);
-    }
-    if !current.is_empty() {
-        spans.push(Span::styled(
-            current,
-            Style::default()
-                .fg(current_color.unwrap_or(SLATE))
-                .add_modifier(modifier),
-        ));
     }
     spans
-}
-
-fn mirror(text: &str) -> String {
-    text.chars()
-        .rev()
-        .map(|ch| match ch {
-            '╲' => '╱',
-            '╱' => '╲',
-            '(' => ')',
-            ')' => '(',
-            '╢' => '╟',
-            '╟' => '╢',
-            '╭' => '╮',
-            '╮' => '╭',
-            '╰' => '╯',
-            '╯' => '╰',
-            '╔' => '╗',
-            '╗' => '╔',
-            '╚' => '╝',
-            '╝' => '╚',
-            '╡' => '╞',
-            '╞' => '╡',
-            other => other,
-        })
-        .collect()
 }
 
 fn ornament_color(ch: char) -> Color {
     match ch {
-        '◉' => ICHOR,
         '▓' => BONE_DIM,
-        '█' => ASH,
         '▒' => Color::Rgb(78, 76, 69),
-        '░' => SLATE,
-        '(' | ')' => ASH,
         'a'..='z' => ASH,
-        '╲' | '╱' | '│' => Color::Rgb(72, 70, 64),
         _ => SLATE,
     }
 }
 
-fn ornament_spans(text: &str) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let mut current = String::new();
-    let mut current_color = None;
-    for ch in text.chars() {
-        let color = ornament_color(ch);
-        if current_color != Some(color) && !current.is_empty() {
-            spans.push(Span::styled(
-                std::mem::take(&mut current),
-                Style::default().fg(current_color.unwrap_or(SLATE)),
-            ));
-        }
-        current_color = Some(color);
-        current.push(ch);
-    }
-    if !current.is_empty() {
-        spans.push(Span::styled(
-            current,
-            Style::default().fg(current_color.unwrap_or(SLATE)),
-        ));
-    }
-    spans
+fn ornament_cells(text: &str) -> impl Iterator<Item = (char, Style)> + '_ {
+    text.chars()
+        .map(|ch| (ch, Style::default().fg(ornament_color(ch))))
 }
 
 // ── status line: project legend + notice ──────────────────────────────────────
@@ -666,7 +539,7 @@ fn render_empty_column(frame: &mut Frame<'_>, area: Rect, active: bool, tick: u6
                 }
             })
             .collect();
-        lines.push(Line::from(ornament_spans(&animated)));
+        lines.push(Line::from(group_cells(ornament_cells(&animated))));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled("empty", Style::default().fg(ASH))));
@@ -975,6 +848,7 @@ mod tests {
                 id: id as u64 + 1,
                 title: title.to_string(),
                 column: *column,
+                ..Task::default()
             });
         }
         board.sync_projects();
@@ -1000,6 +874,21 @@ mod tests {
             first, later,
             "frames should differ as the animation advances"
         );
+    }
+
+    #[test]
+    fn banner_fills_the_width() {
+        for title in [TITLE_LARGE, TITLE_SMALL] {
+            for side in (0..24).chain([99, 180]) {
+                let width = pod_width(title) + side;
+                let lines = banner(width, title, 9);
+                assert_eq!(lines.len(), title.len() + 2);
+                assert!(lines.iter().all(|line| line.width() == width));
+            }
+        }
+        for width in 8..70 {
+            assert!(small_banner(width, 9).width() <= width);
+        }
     }
 
     #[test]

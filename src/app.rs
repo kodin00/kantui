@@ -1,6 +1,13 @@
-use crate::model::{normalize_task_title, project_from_title, Board, Column, Rgb, Task};
+use crate::{
+    model::{normalize_task_title, project_from_title, unix_now, Board, Column, Rgb, Task},
+    sync::{self, Change, Syncer, Update},
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
 
 pub enum Mode {
     Normal,
@@ -28,6 +35,8 @@ pub struct App {
     pub quit: bool,
     /// Animation frame counter, advanced by the event loop.
     pub tick: u64,
+    /// `None` unless sync is configured.
+    pub sync: Option<Syncer>,
     data_path: PathBuf,
 }
 
@@ -41,6 +50,7 @@ impl App {
             notice: None,
             quit: false,
             tick: 0,
+            sync: None,
             data_path,
         }
     }
@@ -335,6 +345,7 @@ impl App {
                     id,
                     title,
                     column: Column::from_index(self.column),
+                    ..Task::default()
                 });
                 self.notice = Some(format!(
                     "task added to {}",
@@ -356,10 +367,166 @@ impl App {
     }
 
     fn remove_task(&mut self, task_id: u64) {
-        self.board.tasks.retain(|task| task.id != task_id);
-        self.board.sync_projects();
+        self.board.remove(task_id);
         self.notice = Some("task deleted".to_string());
         self.persist();
+    }
+
+    /// Drops tasks that have sat in DONE for a day. Waits while a dialog is open or a
+    /// task is being carried, so nothing disappears from under the cursor.
+    pub fn clean_done(&mut self, now: u64) {
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let stamped = self.board.stamp_done(now);
+        let mut cleaned = 0;
+        self.keep_selection(|board| cleaned = board.take_expired(now).len());
+        if cleaned > 0 {
+            self.notice = Some(format!("cleaned {cleaned} done"));
+        }
+        if stamped || cleaned > 0 {
+            self.persist();
+        }
+    }
+
+    /// Changes the board from the outside while the same tasks stay selected. The cursor
+    /// follows its task into another column.
+    fn keep_selection(&mut self, change: impl FnOnce(&mut Board)) {
+        let mut selected = [0, 1, 2].map(|column| {
+            self.column_tasks(column)
+                .nth(self.rows[column])
+                .map(|task| task.id)
+        });
+        let focused = selected[self.column];
+        change(&mut self.board);
+        if let Some(task) = self
+            .board
+            .tasks
+            .iter()
+            .find(|task| Some(task.id) == focused)
+        {
+            self.column = task.column.index();
+            selected[self.column] = focused;
+        }
+        for (column, selected) in selected.into_iter().enumerate() {
+            let row = self
+                .column_tasks(column)
+                .position(|task| Some(task.id) == selected);
+            if let Some(row) = row {
+                self.rows[column] = row;
+            }
+        }
+        self.clamp_rows();
+    }
+
+    /// Moves sync along without blocking; called every frame.
+    pub fn sync_tick(&mut self) {
+        self.receive_sync();
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        if let Some(sync) = &mut self.sync {
+            if sync.is_due() {
+                sync.start_round(&self.board);
+            }
+        }
+    }
+
+    /// Takes in what the sync thread reported. Visible changes wait while a dialog is open
+    /// or a task is being carried.
+    fn receive_sync(&mut self) {
+        let mut created = Vec::new();
+        let mut finished = None;
+        while let Some(update) = self.sync.as_mut().and_then(Syncer::receive) {
+            match update {
+                Update::Change(change @ Change::Created { .. }) => created.push(change),
+                Update::Change(change) => {
+                    if let Some(sync) = &mut self.sync {
+                        sync.queue.push(change);
+                    }
+                }
+                Update::Finished(result) => finished = Some(result),
+                Update::Stopped => {
+                    self.sync = None;
+                    self.notice = Some("sync stopped, restart kantui to resume".to_string());
+                }
+            }
+        }
+        if !created.is_empty() {
+            self.link_created(&created);
+        }
+
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        if matches!(self.mode, Mode::Normal) {
+            let queue = std::mem::take(&mut sync.queue);
+            if !queue.is_empty() {
+                let now = unix_now();
+                self.keep_selection(|board| {
+                    for change in &queue {
+                        change.apply(board, now);
+                    }
+                    board.sync_projects();
+                });
+                self.persist();
+            }
+        }
+        if let Some(sync) = &mut self.sync {
+            if let Some(result) = finished {
+                sync.finish_round(result, &self.board);
+            }
+            if matches!(self.mode, Mode::Normal) && sync.notice.is_some() {
+                self.notice = sync.notice.take();
+            }
+        }
+    }
+
+    /// Saves new server ids at once, whatever the mode, so a crash cannot upload a task twice.
+    /// This changes nothing on screen.
+    fn link_created(&mut self, created: &[Change]) {
+        let now = unix_now();
+        let apply = |board: &mut Board| created.iter().for_each(|change| change.apply(board, now));
+        if let Mode::Carry { snapshot, .. } = &mut self.mode {
+            // Cancelling the move must keep the links, and an undecided move stays out of
+            // the file.
+            std::mem::swap(&mut self.board.tasks, snapshot);
+            apply(&mut self.board);
+            let saved = self.board.save(&self.data_path);
+            std::mem::swap(&mut self.board.tasks, snapshot);
+            apply(&mut self.board);
+            if let Err(error) = saved {
+                self.notice = Some(format!("could not save board: {error:#}"));
+            }
+        } else {
+            apply(&mut self.board);
+            self.persist();
+        }
+    }
+
+    /// Sends what is left before quitting. Returns false if changes are still unsent.
+    pub fn finish_sync(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        self.mode = Mode::Normal;
+        if let Some(sync) = &mut self.sync {
+            sync.failures = 0;
+        }
+        loop {
+            self.receive_sync();
+            let Some(sync) = &mut self.sync else {
+                return true;
+            };
+            if !sync::has_unsent(&self.board) {
+                return true;
+            }
+            if Instant::now() >= deadline || (!sync.busy && sync.failures > 0) {
+                return false;
+            }
+            if !sync.busy {
+                sync.start_round(&self.board);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn clamp_rows(&mut self) {
@@ -370,8 +537,12 @@ impl App {
     }
 
     fn persist(&mut self) {
+        self.board.stamp_done(unix_now());
         if let Err(error) = self.board.save(&self.data_path) {
             self.notice = Some(format!("could not save board: {error:#}"));
+        }
+        if let Some(sync) = &mut self.sync {
+            sync.touch(&self.board);
         }
     }
 }
@@ -408,6 +579,7 @@ fn delete_char_at(input: &mut String, cursor: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DONE_TTL_SECS;
 
     fn app() -> App {
         let dir = std::env::temp_dir().join(format!("kantui-test-{}", std::process::id()));
@@ -463,5 +635,30 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.column_tasks(0).count(), 0);
         assert!(app.board.project_colors.is_empty());
+    }
+
+    #[test]
+    fn cleaning_done_keeps_the_selection_and_waits_for_dialogs() {
+        let mut app = app();
+        for (id, done_at) in [(1, 0), (2, 500)] {
+            app.board.tasks.push(Task {
+                id,
+                title: format!("task {id}"),
+                column: Column::Done,
+                done_at: Some(done_at),
+                ..Task::default()
+            });
+        }
+        app.column = 2;
+        app.rows[2] = 1;
+
+        press(&mut app, KeyCode::Tab);
+        app.clean_done(DONE_TTL_SECS);
+        assert_eq!(app.board.tasks.len(), 2);
+        press(&mut app, KeyCode::Esc);
+
+        app.clean_done(DONE_TTL_SECS);
+        assert_eq!(app.board.tasks.len(), 1);
+        assert_eq!(app.selected_task().unwrap().id, 2);
     }
 }

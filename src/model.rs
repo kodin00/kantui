@@ -45,6 +45,37 @@ pub struct Task {
     pub id: u64,
     pub title: String,
     pub column: Column,
+    /// Unix seconds when the task landed in DONE; `None` anywhere else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_at: Option<u64>,
+    /// The synced copy of this task, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+}
+
+/// A task as the sync server last reported it. Differences from the task are unsent edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub id: String,
+    pub title: String,
+    pub completed: bool,
+}
+
+/// Sync bookkeeping. Links and tombstones only mean something to the server they came from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncState {
+    pub server: String,
+    /// Tasks deleted here whose synced copy still has to go.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tombstones: Vec<Tombstone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub id: String,
+    /// Whether the synced copy was completed when the task was deleted.
+    pub completed: bool,
 }
 
 impl Default for Task {
@@ -53,8 +84,20 @@ impl Default for Task {
             id: 0,
             title: String::new(),
             column: Column::Todo,
+            done_at: None,
+            link: None,
         }
     }
+}
+
+/// Finished tasks are cleaned up after a day in DONE.
+pub const DONE_TTL_SECS: u64 = 24 * 60 * 60;
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
 }
 
 pub type Rgb = [u8; 3];
@@ -66,6 +109,8 @@ pub struct Board {
     pub next_id: u64,
     /// Stable, unique colour per project tag. Projects only exist while a task carries their tag.
     pub project_colors: BTreeMap<String, Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncState>,
 }
 
 impl Default for Board {
@@ -74,6 +119,7 @@ impl Default for Board {
             tasks: Vec::new(),
             next_id: 1,
             project_colors: BTreeMap::new(),
+            sync: None,
         }
     }
 }
@@ -121,6 +167,87 @@ impl Board {
             .saturating_add(1)
             .max(self.next_id);
         self.sync_projects();
+    }
+
+    /// Starts the clock on tasks that entered DONE and clears it on tasks that left.
+    /// Returns whether anything changed.
+    pub fn stamp_done(&mut self, now: u64) -> bool {
+        let mut changed = false;
+        for task in &mut self.tasks {
+            let done_at = match task.column {
+                Column::Done => task.done_at.or(Some(now)),
+                _ => None,
+            };
+            changed |= task.done_at != done_at;
+            task.done_at = done_at;
+        }
+        changed
+    }
+
+    /// Removes and returns tasks that have been in DONE for at least a day.
+    pub fn take_expired(&mut self, now: u64) -> Vec<Task> {
+        let expired = |task: &Task| {
+            task.column == Column::Done
+                && task
+                    .done_at
+                    .is_some_and(|at| now.saturating_sub(at) >= DONE_TTL_SECS)
+        };
+        if !self.tasks.iter().any(expired) {
+            return Vec::new();
+        }
+        let (gone, kept) = std::mem::take(&mut self.tasks)
+            .into_iter()
+            .partition(expired);
+        self.tasks = kept;
+        for task in &gone {
+            self.bury(task);
+        }
+        self.sync_projects();
+        gone
+    }
+
+    pub fn remove(&mut self, task_id: u64) {
+        if let Some(index) = self.tasks.iter().position(|task| task.id == task_id) {
+            let task = self.tasks.remove(index);
+            self.bury(&task);
+            self.sync_projects();
+        }
+    }
+
+    /// Remembers that a deleted task still has a synced copy to delete.
+    fn bury(&mut self, task: &Task) {
+        if let Some(link) = &task.link {
+            self.add_tombstone(&link.id, link.completed);
+        }
+    }
+
+    pub fn add_tombstone(&mut self, id: &str, completed: bool) {
+        let sync = self.sync.get_or_insert_with(SyncState::default);
+        if !sync.tombstones.iter().any(|tombstone| tombstone.id == id) {
+            sync.tombstones.push(Tombstone {
+                id: id.to_string(),
+                completed,
+            });
+        }
+    }
+
+    pub fn tombstones(&self) -> &[Tombstone] {
+        self.sync.as_ref().map_or(&[], |sync| &sync.tombstones)
+    }
+
+    /// Forgets links and tombstones that came from a different server, so its tasks are
+    /// not mistaken for remote deletions on this one.
+    pub fn bind_server(&mut self, server: &str) {
+        if self.sync.as_ref().is_some_and(|sync| sync.server == server) {
+            return;
+        }
+        for task in &mut self.tasks {
+            task.link = None;
+        }
+        self.sync = Some(SyncState {
+            server: server.to_string(),
+            ..SyncState::default()
+        });
     }
 
     /// Projects currently in use, alphabetically, with their task counts.
@@ -317,7 +444,7 @@ mod tests {
         Task {
             id,
             title: title.to_string(),
-            column: Column::Todo,
+            ..Task::default()
         }
     }
 
@@ -365,5 +492,40 @@ mod tests {
         board.tasks.clear();
         board.sync_projects();
         assert!(board.project_colors.is_empty());
+    }
+
+    #[test]
+    fn done_tasks_expire_after_a_day() {
+        // Boards written before `done_at` existed start the clock when first seen.
+        let mut board: Board = serde_json::from_str(
+            r#"{"tasks":[{"id":1,"title":"[X] old","column":"done"},{"id":2,"title":"open","column":"todo"}],"next_id":3}"#,
+        )
+        .unwrap();
+        assert!(board.stamp_done(1_000));
+        assert!(!board.stamp_done(2_000));
+        assert!(board.take_expired(1_000 + DONE_TTL_SECS - 1).is_empty());
+
+        // Leaving DONE resets the clock.
+        board.tasks[0].column = Column::Going;
+        assert!(board.stamp_done(3_000));
+        board.tasks[0].column = Column::Done;
+        board.stamp_done(4_000);
+        assert!(board.take_expired(1_000 + DONE_TTL_SECS).is_empty());
+
+        let gone = board.take_expired(4_000 + DONE_TTL_SECS);
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].id, 1);
+        assert_eq!(board.tasks.len(), 1);
+    }
+
+    #[test]
+    fn boards_that_never_synced_keep_their_format() {
+        let json =
+            r#"{"tasks":[{"id":1,"title":"a","column":"todo"}],"next_id":2,"project_colors":{}}"#;
+        let mut board: Board = serde_json::from_str(json).unwrap();
+        board.remove(9);
+        assert_eq!(serde_json::to_string(&board).unwrap(), json);
+        board.remove(1);
+        assert!(board.sync.is_none());
     }
 }

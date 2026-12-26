@@ -35,6 +35,28 @@ Kantui saves the board automatically as JSON in the platform's user data directo
 | `Backspace` / `Delete` | Delete the selected task (`Enter` confirms, `Esc` keeps it) |
 | `Esc` | Quit (or cancel whatever dialog is open) |
 
+## Done tasks
+
+Tasks are deleted automatically once they have been in DONE for a day. Moving a task out of DONE resets its clock.
+
+## Sync (optional)
+
+Kantui can share its tasks with other devices through a small todo API, such as a Cloudflare Worker at `https://todo.example.workers.dev`. Without this setup it never touches the network.
+
+```sh
+kantui sync setup    # asks for the Worker URL and the write key, then checks them
+kantui sync status   # shows the server, never the key
+kantui sync off      # forgets the URL and key, keeps the tasks
+```
+
+- Changes are sent about a second after you make them, other devices' changes arrive within a minute, and quitting waits up to 3 seconds for unsent changes. Offline edits are kept and sent later.
+- GOING exists only in Kantui. Other devices see TODO and GOING as open and DONE as completed.
+- Cleaning up DONE also deletes the synced copy. Tasks completed elsewhere over a day before Kantui first sees them are not imported or deleted.
+- Deleting a task on one device deletes it on the others, unless Kantui has an unsent edit to it. When both sides edit the same task, that unsent edit wins too. Titles over 160 characters stay on this device.
+- A read key cannot send changes, so use the write key. It is saved in a file only you can read, `kantui/sync.json` in the user config directory. `KANTUI_SYNC_URL` and `KANTUI_SYNC_KEY` together override that file.
+
+The server needs a bearer-protected `/api/todos` with `GET` (`limit` and `offset`, returning `todos` and `next_offset`) and `POST`, plus `GET`, `PATCH` and `DELETE` on `/api/todos/{id}`. A todo has `id`, `title`, `completed` and `updated_at`.
+
 ## Projects
 
 Start a task title with a tag and it belongs to that project:
