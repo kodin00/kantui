@@ -6,6 +6,7 @@ compile_error!("Kantui supports macOS and Linux only.");
 mod app;
 mod fire;
 mod model;
+mod sync;
 mod ui;
 
 use anyhow::{Context, Result};
@@ -18,12 +19,22 @@ use crossterm::{
 use model::{unix_now, Board};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
+    env,
     io::{self, Stdout},
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 const FRAME_MS: u128 = 60;
+/// How long quitting may take to send the last changes.
+const SYNC_ON_QUIT: Duration = Duration::from_secs(3);
+
+const USAGE: &str = "\
+Usage:
+  kantui               open the board
+  kantui sync setup    sync the board with a todo Worker
+  kantui sync status   show where it syncs to
+  kantui sync off      stop syncing and keep the tasks";
 
 struct TerminalSession {
     terminal: Terminal<CrosstermBackend<Stdout>>,
@@ -62,6 +73,26 @@ impl Drop for TerminalSession {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
+    match args[..] {
+        [] => open_board(),
+        ["sync", "setup"] => sync::setup(),
+        ["sync", "status"] => sync::status(),
+        ["sync", "off"] => sync::off(),
+        ["help" | "-h" | "--help"] => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        // Arguments are not echoed: one of them might be a key.
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn open_board() -> Result<()> {
     let data_path = data_path()?;
     let is_first_run = !data_path.exists();
     let board = Board::load(&data_path)?;
@@ -70,10 +101,25 @@ fn main() -> Result<()> {
     }
 
     let mut app = App::new(board, data_path);
+    // A sync problem never keeps the board from opening.
+    if let Err(error) = start_sync(&mut app) {
+        app.notice = Some(format!("sync is off: {error:#}"));
+    }
     let mut session = TerminalSession::start()?;
     let result = run(&mut session.terminal, &mut app);
     drop(session);
+    if !app.finish_sync(SYNC_ON_QUIT) {
+        eprintln!("kantui: some changes are not synced yet, they go out next time");
+    }
     result
+}
+
+fn start_sync(app: &mut App) -> Result<()> {
+    if let Some((config, _)) = sync::Config::load()? {
+        app.board.bind_server(&config.url);
+        app.sync = Some(sync::Syncer::start(sync::HttpApi::new(config))?);
+    }
+    Ok(())
 }
 
 fn data_path() -> Result<PathBuf> {
@@ -88,6 +134,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Resu
     loop {
         app.tick = (start.elapsed().as_millis() / FRAME_MS) as u64;
         app.clean_done(unix_now());
+        app.sync_tick();
         terminal.draw(|frame| ui::draw(frame, app))?;
         if app.quit {
             break;

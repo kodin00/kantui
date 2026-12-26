@@ -48,6 +48,34 @@ pub struct Task {
     /// Unix seconds when the task landed in DONE; `None` anywhere else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub done_at: Option<u64>,
+    /// The synced copy of this task, if it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<Link>,
+}
+
+/// A task as the sync server last reported it. Differences from the task are unsent edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub id: String,
+    pub title: String,
+    pub completed: bool,
+}
+
+/// Sync bookkeeping. Links and tombstones only mean something to the server they came from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncState {
+    pub server: String,
+    /// Tasks deleted here whose synced copy still has to go.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tombstones: Vec<Tombstone>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tombstone {
+    pub id: String,
+    /// Whether the synced copy was completed when the task was deleted.
+    pub completed: bool,
 }
 
 impl Default for Task {
@@ -57,6 +85,7 @@ impl Default for Task {
             title: String::new(),
             column: Column::Todo,
             done_at: None,
+            link: None,
         }
     }
 }
@@ -80,6 +109,8 @@ pub struct Board {
     pub next_id: u64,
     /// Stable, unique colour per project tag. Projects only exist while a task carries their tag.
     pub project_colors: BTreeMap<String, Rgb>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync: Option<SyncState>,
 }
 
 impl Default for Board {
@@ -88,6 +119,7 @@ impl Default for Board {
             tasks: Vec::new(),
             next_id: 1,
             project_colors: BTreeMap::new(),
+            sync: None,
         }
     }
 }
@@ -167,8 +199,55 @@ impl Board {
             .into_iter()
             .partition(expired);
         self.tasks = kept;
+        for task in &gone {
+            self.bury(task);
+        }
         self.sync_projects();
         gone
+    }
+
+    pub fn remove(&mut self, task_id: u64) {
+        if let Some(index) = self.tasks.iter().position(|task| task.id == task_id) {
+            let task = self.tasks.remove(index);
+            self.bury(&task);
+            self.sync_projects();
+        }
+    }
+
+    /// Remembers that a deleted task still has a synced copy to delete.
+    fn bury(&mut self, task: &Task) {
+        if let Some(link) = &task.link {
+            self.add_tombstone(&link.id, link.completed);
+        }
+    }
+
+    pub fn add_tombstone(&mut self, id: &str, completed: bool) {
+        let sync = self.sync.get_or_insert_with(SyncState::default);
+        if !sync.tombstones.iter().any(|tombstone| tombstone.id == id) {
+            sync.tombstones.push(Tombstone {
+                id: id.to_string(),
+                completed,
+            });
+        }
+    }
+
+    pub fn tombstones(&self) -> &[Tombstone] {
+        self.sync.as_ref().map_or(&[], |sync| &sync.tombstones)
+    }
+
+    /// Forgets links and tombstones that came from a different server, so its tasks are
+    /// not mistaken for remote deletions on this one.
+    pub fn bind_server(&mut self, server: &str) {
+        if self.sync.as_ref().is_some_and(|sync| sync.server == server) {
+            return;
+        }
+        for task in &mut self.tasks {
+            task.link = None;
+        }
+        self.sync = Some(SyncState {
+            server: server.to_string(),
+            ..SyncState::default()
+        });
     }
 
     /// Projects currently in use, alphabetically, with their task counts.
@@ -437,5 +516,16 @@ mod tests {
         assert_eq!(gone.len(), 1);
         assert_eq!(gone[0].id, 1);
         assert_eq!(board.tasks.len(), 1);
+    }
+
+    #[test]
+    fn boards_that_never_synced_keep_their_format() {
+        let json =
+            r#"{"tasks":[{"id":1,"title":"a","column":"todo"}],"next_id":2,"project_colors":{}}"#;
+        let mut board: Board = serde_json::from_str(json).unwrap();
+        board.remove(9);
+        assert_eq!(serde_json::to_string(&board).unwrap(), json);
+        board.remove(1);
+        assert!(board.sync.is_none());
     }
 }
