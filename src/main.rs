@@ -6,6 +6,7 @@ compile_error!("Kantui supports macOS and Linux only.");
 mod app;
 mod fire;
 mod model;
+mod order;
 mod sync;
 mod ui;
 mod update;

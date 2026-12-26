@@ -37,6 +37,15 @@ impl Column {
     pub fn from_index(index: usize) -> Self {
         Self::ALL[index.min(2)]
     }
+
+    /// The column of a synced todo. Completed ones are never under way.
+    pub fn of(completed: bool, going: bool) -> Self {
+        match (completed, going) {
+            (true, _) => Column::Done,
+            (false, true) => Column::Going,
+            (false, false) => Column::Todo,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +57,10 @@ pub struct Task {
     /// Unix seconds when the task landed in DONE; `None` anywhere else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub done_at: Option<u64>,
+    /// Where the task stands among the others on the sync server, lowest on top. Derived from
+    /// the order of the board by [`Board::rank`]; `None` unless the server keeps an order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<i64>,
     /// The synced copy of this task, if it has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<Link>,
@@ -59,6 +72,11 @@ pub struct Link {
     pub id: String,
     pub title: String,
     pub completed: bool,
+    /// `None` here and below: the server did not know this field yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub going: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i64>,
 }
 
 /// Sync bookkeeping. Links and tombstones only mean something to the server they came from.
@@ -85,8 +103,25 @@ impl Default for Task {
             title: String::new(),
             column: Column::Todo,
             done_at: None,
+            position: None,
             link: None,
         }
+    }
+}
+
+impl Task {
+    /// Whether the server still has to hear about a new column.
+    pub fn is_moved(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| {
+            link.completed != (self.column == Column::Done)
+                || (link.going).is_some_and(|going| going != (self.column == Column::Going))
+        })
+    }
+
+    /// Whether the server still has to hear about a new place in the column.
+    pub fn is_reordered(&self) -> bool {
+        let synced = self.link.as_ref().and_then(|link| link.position);
+        synced.is_some() && self.position.is_some() && self.position != synced
     }
 }
 
@@ -167,6 +202,7 @@ impl Board {
             .saturating_add(1)
             .max(self.next_id);
         self.sync_projects();
+        self.rank();
     }
 
     /// Starts the clock on tasks that entered DONE and clears it on tasks that left.
@@ -244,6 +280,7 @@ impl Board {
         for task in &mut self.tasks {
             task.link = None;
         }
+        self.rank();
         self.sync = Some(SyncState {
             server: server.to_string(),
             ..SyncState::default()
