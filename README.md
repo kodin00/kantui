@@ -58,12 +58,14 @@ kantui sync off      # forgets the URL and key, keeps the tasks
 ```
 
 - Changes are sent about a second after you make them, other devices' changes arrive within a minute, and quitting waits up to 3 seconds for unsent changes. Offline edits are kept and sent later.
-- GOING exists only in Kantui. Other devices see TODO and GOING as open and DONE as completed.
+- Titles, columns and the order within each column sync. When a server learns about GOING and the order later on, tasks in GOING stay there and the order on your board wins.
+- With a server that only knows titles and completion, GOING and the order stay on this device.
+- A task that is moved here and finished elsewhere at the same time ends up in DONE, unless it was reopened here.
 - Cleaning up DONE also deletes the synced copy. Tasks completed elsewhere over a day before Kantui first sees them are not imported or deleted.
-- Deleting a task on one device deletes it on the others, unless Kantui has an unsent edit to it. When both sides edit the same task, that unsent edit wins too. Titles over 160 characters stay on this device.
+- Deleting a task on one device deletes it on the others, unless Kantui has an unsent new title or column for it. When both sides edit the same task, unsent edits win too. Titles over 160 characters stay on this device.
 - A read key cannot send changes, so use the write key. It is saved in a file only you can read, `kantui/sync.json` in the user config directory. `KANTUI_SYNC_URL` and `KANTUI_SYNC_KEY` together override that file.
 
-The server needs a bearer-protected `/api/todos` with `GET` (`limit` and `offset`, returning `todos` and `next_offset`) and `POST`, plus `GET`, `PATCH` and `DELETE` on `/api/todos/{id}`. A todo has `id`, `title`, `completed` and `updated_at`.
+The server needs a bearer-protected `/api/todos` with `GET` (`limit` and `offset`, returning `todos` and `next_offset`) and `POST`, plus `GET`, `PATCH` and `DELETE` on `/api/todos/{id}`. A todo has `id`, `title`, `completed` and `updated_at`, and optionally `going` and `position`, an integer that sorts each column from low to high.
 
 ## Projects
 

@@ -538,6 +538,7 @@ impl App {
 
     fn persist(&mut self) {
         self.board.stamp_done(unix_now());
+        self.board.rank();
         if let Err(error) = self.board.save(&self.data_path) {
             self.notice = Some(format!("could not save board: {error:#}"));
         }

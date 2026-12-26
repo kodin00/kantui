@@ -43,6 +43,9 @@ pub struct Record {
     pub id: String,
     pub title: String,
     pub completed: bool,
+    /// Older Workers know neither of these.
+    pub going: Option<bool>,
+    pub position: Option<i64>,
     pub updated_at: String,
 }
 
@@ -52,7 +55,13 @@ impl Record {
             id: self.id.clone(),
             title: self.title.clone(),
             completed: self.completed,
+            going: self.going,
+            position: self.position,
         }
+    }
+
+    fn column(&self) -> Column {
+        Column::of(self.completed, self.going == Some(true))
     }
 
     /// When a completed todo was finished, as far as the server knows.
@@ -94,18 +103,28 @@ impl fmt::Display for ApiError {
     }
 }
 
+/// The fields of a todo to set. Fields the Worker may not know are only sent to one that
+/// returned them before.
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Edit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub going: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<i64>,
+}
+
 /// The Worker's todo API. `None` always means the server confirmed the todo is gone.
 pub trait Api {
     /// Every todo, newest first. Paging can miss some, so absence proves nothing.
     fn list(&self) -> Result<Vec<Record>, ApiError>;
     fn get(&self, id: &str) -> Result<Option<Record>, ApiError>;
-    fn create(&self, title: &str) -> Result<Record, ApiError>;
-    fn update(
-        &self,
-        id: &str,
-        title: Option<&str>,
-        completed: Option<bool>,
-    ) -> Result<Option<Record>, ApiError>;
+    /// New todos are always open.
+    fn create(&self, todo: &Edit) -> Result<Record, ApiError>;
+    fn update(&self, id: &str, edit: &Edit) -> Result<Option<Record>, ApiError>;
     fn delete(&self, id: &str) -> Result<(), ApiError>;
 }
 
@@ -143,6 +162,10 @@ fn is_done(task: &Task) -> bool {
     task.column == Column::Done
 }
 
+fn is_going(task: &Task) -> bool {
+    task.column == Column::Going
+}
+
 fn title_edited(task: &Task) -> bool {
     match &task.link {
         Some(link) => !same_title(&task.title, &link.title),
@@ -158,8 +181,7 @@ fn is_too_long(task: &Task) -> bool {
 pub fn has_unsent(board: &Board) -> bool {
     !board.tombstones().is_empty()
         || board.tasks.iter().any(|task| {
-            let moved = (task.link.as_ref()).is_some_and(|link| link.completed != is_done(task));
-            moved || (title_edited(task) && !is_too_long(task))
+            task.is_moved() || task.is_reordered() || (title_edited(task) && !is_too_long(task))
         })
 }
 
@@ -189,7 +211,9 @@ impl Change {
         match self {
             Change::Created { task_id, record } => match find(board, *task_id) {
                 Some(index) if board.tasks[index].link.is_none() => {
-                    board.tasks[index].link = Some(record.link());
+                    let task = &mut board.tasks[index];
+                    task.position = record.position;
+                    task.link = Some(record.link());
                 }
                 // Deleted, or linked to another todo, while the request was in flight.
                 _ => board.add_tombstone(&record.id, record.completed),
@@ -202,17 +226,10 @@ impl Change {
                 let Some(index) = find(board, *task_id) else {
                     return;
                 };
-                let task = &mut board.tasks[index];
-                if task.link.as_ref().map(|link| &link.id) != Some(&record.id) {
-                    return;
+                let link = board.tasks[index].link.as_ref();
+                if link.is_some_and(|link| link.id == record.id) {
+                    follow(board, index, seen, record, now);
                 }
-                if same_title(&task.title, &seen.title) {
-                    task.title = canonical_title(&record.title);
-                }
-                if is_done(task) == seen.completed && seen.completed != record.completed {
-                    set_completed(task, record, now);
-                }
-                task.link = Some(record.link());
             }
             Change::Gone { task_id, id } => {
                 let Some(index) = find(board, *task_id) else {
@@ -221,8 +238,9 @@ impl Change {
                 let task = &mut board.tasks[index];
                 match &task.link {
                     Some(link) if link.id == *id => {
-                        if title_edited(task) || link.completed != is_done(task) {
-                            // Unsent edits win over the deletion: upload it again.
+                        if title_edited(task) || task.is_moved() {
+                            // Unsent edits win over the deletion: upload it again. A new
+                            // position is not worth that, it may only have made room.
                             task.link = None;
                         } else {
                             board.tasks.remove(index);
@@ -239,24 +257,34 @@ impl Change {
                 {
                     return;
                 }
-                let twin = board.tasks.iter_mut().find(|task| {
-                    task.link.is_none()
-                        && is_done(task) == record.completed
-                        && same_title(&task.title, &record.title)
-                });
-                if let Some(twin) = twin {
-                    twin.link = Some(record.link());
+                let twin = (board.tasks.iter().enumerate())
+                    .filter(|(_, task)| {
+                        task.link.is_none()
+                            && is_done(task) == record.completed
+                            && same_title(&task.title, &record.title)
+                    })
+                    .min_by_key(|(_, task)| task.column != record.column())
+                    .map(|(index, _)| index);
+                if let Some(index) = twin {
+                    let seen = Link {
+                        title: board.tasks[index].title.clone(),
+                        // Started on either side means started.
+                        going: Some(false),
+                        ..record.link()
+                    };
+                    follow(board, index, &seen, record, now);
                     return;
                 }
-                let mut task = Task {
+                board.tasks.push(Task {
                     id: board.next_id,
                     title: canonical_title(&record.title),
+                    column: record.column(),
+                    done_at: record.completed.then(|| record.done_at(now)),
+                    position: record.position,
                     link: Some(record.link()),
-                    ..Task::default()
-                };
-                set_completed(&mut task, record, now);
+                });
                 board.next_id = board.next_id.saturating_add(1);
-                board.tasks.push(task);
+                board.place(board.tasks.len() - 1);
             }
             Change::Settled(id) => {
                 if let Some(sync) = &mut board.sync {
@@ -267,13 +295,95 @@ impl Change {
     }
 }
 
-fn set_completed(task: &mut Task, record: &Record, now: u64) {
-    task.column = if record.completed {
-        Column::Done
-    } else {
-        Column::Todo
+/// Links a task to a record and takes over the fields that still equal `seen`.
+fn follow(board: &mut Board, index: usize, seen: &Link, record: &Record, now: u64) {
+    let task = &mut board.tasks[index];
+    if same_title(&task.title, &seen.title) {
+        task.title = canonical_title(&record.title);
+    }
+
+    let mut completed = is_done(task);
+    if completed == seen.completed {
+        completed = record.completed;
+    }
+    let mut going = is_going(task);
+    if Some(going) == seen.going {
+        going = record.going.unwrap_or(going);
+    }
+    let column = Column::of(completed, going);
+    let mut relocated = column != task.column;
+    if relocated {
+        task.column = column;
+        task.done_at = completed.then(|| record.done_at(now));
+    }
+
+    let ordered = (task.link.as_ref()).is_some_and(|link| link.position.is_some());
+    if !ordered {
+        // The first position the server reports. The task stays where the user sees it, and
+        // `rank` works out which positions have to change for that.
+        task.position = record.position;
+    } else if record.position.is_some() && task.position == seen.position {
+        relocated |= task.position != record.position;
+        task.position = record.position;
+    }
+    task.link = Some(record.link());
+    if relocated {
+        board.place(index);
+    }
+}
+
+/// Sends a linked task's edits and returns what the board has to take in, if anything.
+/// `record` is the todo's current state.
+fn push(api: &impl Api, task: &Task, mut record: Record) -> Result<Option<Change>, ApiError> {
+    let Some(link) = &task.link else {
+        return Ok(None);
     };
-    task.done_at = record.completed.then(|| record.done_at(now));
+    let (done, going) = (is_done(task), is_going(task));
+    let done_edited = done != link.completed;
+    let stays_open = !(if done_edited { done } else { record.completed });
+    let edit = Edit {
+        title: (title_edited(task) && !same_title(&task.title, &record.title))
+            .then(|| wire_title(&task.title))
+            .flatten(),
+        completed: (done_edited && done != record.completed).then_some(done),
+        // A task that was in GOING before the server knew about it is news to the server. A
+        // task finished on either side is finished, whoever else started it.
+        going: record.going.and_then(|remote| {
+            let edited = going != link.going.unwrap_or(false);
+            (stays_open && edited && going != remote).then_some(going)
+        }),
+        position: task.position.filter(|_| {
+            task.is_reordered() && record.position.is_some() && record.position != task.position
+        }),
+    };
+    let sent = edit != Edit::default();
+    if sent {
+        record = match api.update(&link.id, &edit)? {
+            Some(record) => record,
+            None => {
+                return Ok(Some(Change::Gone {
+                    task_id: task.id,
+                    id: link.id.clone(),
+                }))
+            }
+        };
+    }
+    // Whatever the server made of an edit settles it, or it would be sent forever.
+    Ok((sent || record.link() != *link).then(|| Change::Merged {
+        task_id: task.id,
+        seen: Link {
+            id: link.id.clone(),
+            // A title that cannot be sent stays an unsent edit.
+            title: match is_too_long(task) {
+                true => link.title.clone(),
+                false => task.title.clone(),
+            },
+            completed: done,
+            going: Some(going),
+            position: task.position,
+        },
+        record,
+    }))
 }
 
 /// One pass over everything: fetch, then push. `board` is a copy that follows along.
@@ -320,54 +430,22 @@ pub fn round(
         let Some(link) = &task.link else {
             continue;
         };
-        let gone = Change::Gone {
-            task_id: task.id,
-            id: link.id.clone(),
-        };
-        let Some(mut record) = look_up(&link.id)? else {
-            emit(&mut board, gone);
-            continue;
-        };
-
-        let title = (title_edited(&task) && !same_title(&task.title, &record.title))
-            .then(|| wire_title(&task.title))
-            .flatten();
-        let done = is_done(&task);
-        let completed = (done != link.completed && done != record.completed).then_some(done);
-        if title.is_some() || completed.is_some() {
-            record = match api.update(&link.id, title.as_deref(), completed) {
-                Ok(Some(record)) => record,
-                Ok(None) => {
-                    emit(&mut board, gone);
-                    continue;
-                }
-                Err(error) if error.is_rejection() => {
-                    rejection = Some(error);
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-        }
-        if record.link() != *link {
-            let seen = Link {
-                id: link.id.clone(),
-                // A title that cannot be sent stays an unsent edit.
-                title: if is_too_long(&task) {
-                    link.title.clone()
-                } else {
-                    task.title.clone()
-                },
-                completed: done,
-            };
-            let task_id = task.id;
+        let Some(record) = look_up(&link.id)? else {
+            let id = link.id.clone();
             emit(
                 &mut board,
-                Change::Merged {
-                    task_id,
-                    seen,
-                    record,
+                Change::Gone {
+                    task_id: task.id,
+                    id,
                 },
             );
+            continue;
+        };
+        match push(api, &task, record) {
+            Ok(Some(change)) => emit(&mut board, change),
+            Ok(None) => {}
+            Err(error) if error.is_rejection() => rejection = Some(error),
+            Err(error) => return Err(error),
         }
     }
 
@@ -381,40 +459,36 @@ pub fn round(
         }
     }
 
+    board.rank();
     for task_id in unlinked {
-        let Some(task) = board.tasks.iter().find(|task| task.id == task_id).cloned() else {
+        let find = |board: &Board| board.tasks.iter().find(|task| task.id == task_id).cloned();
+        let Some(task) = find(&board).filter(|task| task.link.is_none()) else {
             continue;
         };
-        let (None, Some(title)) = (&task.link, wire_title(&task.title)) else {
+        let Some(title) = wire_title(&task.title) else {
             continue;
         };
-        let record = match api.create(&title) {
-            Ok(record) => record,
-            Err(error) if error.is_rejection() => {
-                rejection = Some(error);
-                continue;
+        // Only a server that is known to keep an order gets to hear about it. Any other one
+        // puts new todos last, which is right too since they go out from top to bottom.
+        let todo = Edit {
+            title: Some(title),
+            going: (task.position.is_some() && is_going(&task)).then_some(true),
+            position: task.position,
+            ..Edit::default()
+        };
+        let result = api.create(&todo).and_then(|record| {
+            let created = record.clone();
+            emit(&mut board, Change::Created { task_id, record });
+            match find(&board) {
+                Some(task) => push(api, &task, created),
+                None => Ok(None),
             }
+        });
+        match result {
+            Ok(Some(change)) => emit(&mut board, change),
+            Ok(None) => {}
+            Err(error) if error.is_rejection() => rejection = Some(error),
             Err(error) => return Err(error),
-        };
-        let id = record.id.clone();
-        emit(&mut board, Change::Created { task_id, record });
-        // The API always creates open todos.
-        if is_done(&task) {
-            if let Some(record) = api.update(&id, None, Some(true))? {
-                let seen = Link {
-                    id,
-                    title: task.title,
-                    completed: true,
-                };
-                emit(
-                    &mut board,
-                    Change::Merged {
-                        task_id,
-                        seen,
-                        record,
-                    },
-                );
-            }
         }
     }
     rejection.map_or(Ok(()), Err)
@@ -613,7 +687,7 @@ impl HttpApi {
         &self,
         method: Method,
         path: &str,
-        body: Option<serde_json::Value>,
+        body: Option<&Edit>,
     ) -> Result<(u16, Vec<u8>), ApiError> {
         let mut key = HeaderValue::from_str(&format!("Bearer {}", self.config.key))
             .map_err(|_| ApiError::Status(401))?;
@@ -625,7 +699,7 @@ impl HttpApi {
         let response = match body {
             Some(body) => request
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(body.to_string())
+                .body(serde_json::json!(body).to_string())
                 .map_err(ureq::Error::from)
                 .and_then(|request| self.agent.run(request)),
             None => request
@@ -648,7 +722,7 @@ impl HttpApi {
         &self,
         method: Method,
         id: &str,
-        body: Option<serde_json::Value>,
+        body: Option<&Edit>,
     ) -> Result<Option<(u16, Vec<u8>)>, ApiError> {
         if !is_todo_id(id) {
             return Err(ApiError::Invalid);
@@ -694,26 +768,13 @@ impl Api for HttpApi {
             .transpose()
     }
 
-    fn create(&self, title: &str) -> Result<Record, ApiError> {
-        let body = serde_json::json!({ "title": title });
-        let (status, body) = self.send(Method::POST, "", Some(body))?;
+    fn create(&self, todo: &Edit) -> Result<Record, ApiError> {
+        let (status, body) = self.send(Method::POST, "", Some(todo))?;
         decode_record(status, 201, &body)
     }
 
-    fn update(
-        &self,
-        id: &str,
-        title: Option<&str>,
-        completed: Option<bool>,
-    ) -> Result<Option<Record>, ApiError> {
-        let mut body = serde_json::Map::new();
-        if let Some(title) = title {
-            body.insert("title".to_string(), title.into());
-        }
-        if let Some(completed) = completed {
-            body.insert("completed".to_string(), completed.into());
-        }
-        self.send_item(Method::PATCH, id, Some(body.into()))?
+    fn update(&self, id: &str, edit: &Edit) -> Result<Option<Record>, ApiError> {
+        self.send_item(Method::PATCH, id, Some(edit))?
             .map(|(status, body)| decode_record(status, 200, &body))
             .transpose()
     }
@@ -979,6 +1040,7 @@ mod tests {
 
     const URL: &str = "https://todo.example.workers.dev";
     const KEY: &str = "test-key-test-key-test-key";
+    const STEP: i64 = 1 << 20;
     const TODAY: &str = "2026-01-10T00:00:00.000Z";
     const LONG_AGO: &str = "2025-01-10T00:00:00.000Z";
 
@@ -998,12 +1060,32 @@ mod tests {
         /// Every request that was not a read.
         writes: Vec<String>,
         delay: Duration,
+        /// Behaves like a Worker from before `going` and `position`.
+        old: bool,
+        /// Results reach the board one by one, with a save after each.
+        trickle: bool,
+    }
+
+    impl State {
+        fn show(&self, todo: &Record) -> Record {
+            let mut todo = todo.clone();
+            if self.old {
+                (todo.going, todo.position) = (None, None);
+            }
+            todo
+        }
     }
 
     #[derive(Clone, Default)]
     struct Fake(Arc<Mutex<State>>);
 
     impl Fake {
+        fn old() -> Self {
+            let fake = Self::default();
+            fake.state().old = true;
+            fake
+        }
+
         fn state(&self) -> MutexGuard<'_, State> {
             self.0.lock().unwrap()
         }
@@ -1018,22 +1100,61 @@ mod tests {
         fn add(&self, title: &str, completed: bool, updated_at: &str) -> String {
             let mut state = self.state();
             state.next_id += 1;
-            let id = format!("00000000-0000-4000-8000-{:012x}", state.next_id);
+            // Scrambled, so that ids do not happen to follow the order of creation.
+            let scrambled = state.next_id.wrapping_mul(0x9E37_79B9_7F4A) & 0xFFFF_FFFF_FFFF;
+            let id = format!("00000000-0000-4000-8000-{scrambled:012x}");
+            let last = state.todos.iter().filter_map(|todo| todo.position).max();
             state.todos.push(Record {
                 id: id.clone(),
                 title: title.to_string(),
                 completed,
+                going: Some(false),
+                position: Some(last.unwrap_or(0).max(0) + STEP),
                 updated_at: updated_at.to_string(),
             });
             id
         }
 
-        fn edit(&self, id: &str, title: Option<&str>, completed: Option<bool>) {
+        fn patch(&self, id: &str, edit: Edit) {
             let mut state = self.state();
             let todo = state.todos.iter_mut().find(|todo| todo.id == id).unwrap();
-            todo.title = title.unwrap_or(&todo.title).to_string();
-            todo.completed = completed.unwrap_or(todo.completed);
+            todo.title = edit.title.unwrap_or(todo.title.clone());
+            todo.completed = edit.completed.unwrap_or(todo.completed);
+            todo.going = edit
+                .going
+                .or(todo.going)
+                .map(|going| going && !todo.completed);
+            todo.position = edit.position.or(todo.position);
             todo.updated_at = TODAY.to_string();
+        }
+
+        fn edit(&self, id: &str, title: Option<&str>, completed: Option<bool>) {
+            self.patch(
+                id,
+                Edit {
+                    title: title.map(str::to_string),
+                    completed,
+                    ..Edit::default()
+                },
+            );
+        }
+
+        /// What every client shows: a column sorted by position, then by id.
+        fn column(&self, column: Column) -> Vec<String> {
+            let mut todos = self.state().todos.clone();
+            todos.retain(|todo| todo.column() == column);
+            todos.sort_by_key(|todo| (todo.position, todo.id.clone()));
+            todos.into_iter().map(|todo| todo.title).collect()
+        }
+
+        /// Logs a write, and catches fields that the server does not know.
+        fn check(&self, action: &str, edit: &Edit) -> Result<(), ApiError> {
+            let mut state = self.enter()?;
+            let json = serde_json::to_string(edit).unwrap();
+            state.writes.push(format!("{action} {json}"));
+            let unknown = edit.going.is_some() || edit.position.is_some();
+            assert!(!(state.old && unknown), "{json} sent to an old server");
+            Ok(())
         }
 
         fn remove(&self, id: &str) {
@@ -1068,33 +1189,41 @@ mod tests {
         fn list(&self) -> Result<Vec<Record>, ApiError> {
             let state = self.enter()?;
             let visible = |todo: &&Record| state.hidden.as_ref() != Some(&todo.id);
-            Ok(state.todos.iter().rev().filter(visible).cloned().collect())
+            let visible = state.todos.iter().rev().filter(visible);
+            Ok(visible.map(|todo| state.show(todo)).collect())
         }
 
         fn get(&self, id: &str) -> Result<Option<Record>, ApiError> {
             let state = self.enter()?;
-            Ok(state.todos.iter().find(|todo| todo.id == id).cloned())
+            let todo = state.todos.iter().find(|todo| todo.id == id);
+            Ok(todo.map(|todo| state.show(todo)))
         }
 
-        fn create(&self, title: &str) -> Result<Record, ApiError> {
-            self.enter()?.writes.push(format!("create {title}"));
-            let id = self.add(&worker_title(title)?, false, TODAY);
+        fn create(&self, todo: &Edit) -> Result<Record, ApiError> {
+            self.check("create", todo)?;
+            assert_eq!(todo.completed, None);
+            let title = worker_title(todo.title.as_ref().unwrap())?;
+            let id = self.add(&title, false, TODAY);
+            let (going, position) = (todo.going, todo.position);
+            self.patch(
+                &id,
+                Edit {
+                    going,
+                    position,
+                    ..Edit::default()
+                },
+            );
             Ok(self.get(&id)?.unwrap())
         }
 
-        fn update(
-            &self,
-            id: &str,
-            title: Option<&str>,
-            completed: Option<bool>,
-        ) -> Result<Option<Record>, ApiError> {
-            let write = format!("update {title:?} {completed:?}");
-            self.enter()?.writes.push(write);
-            let title = title.map(worker_title).transpose()?;
+        fn update(&self, id: &str, edit: &Edit) -> Result<Option<Record>, ApiError> {
+            self.check("update", edit)?;
+            assert_ne!(*edit, Edit::default());
+            let title = edit.title.as_deref().map(worker_title).transpose()?;
             if self.get(id)?.is_none() {
                 return Ok(None);
             }
-            self.edit(id, title.as_deref(), completed);
+            self.patch(id, Edit { title, ..*edit });
             self.get(id)
         }
 
@@ -1134,25 +1263,54 @@ mod tests {
         board.tasks.iter().map(task).collect()
     }
 
-    /// One round, with edits happening on the real board before its results arrive.
+    /// One round, with edits happening on the real board before its results arrive. Ranks the
+    /// board where the app saves it.
     fn sync_during(
         fake: &Fake,
         board: &mut Board,
         edit: impl FnOnce(&mut Board),
     ) -> Result<(), ApiError> {
         let mut changes = Vec::new();
+        board.rank();
         let result = round(fake, board.clone(), now(), &mut |change| {
             changes.push(change);
         });
         edit(board);
+        board.rank();
+        let trickle = fake.state().trickle;
         for change in changes {
             change.apply(board, now());
+            if trickle {
+                board.rank();
+            }
         }
+        board.rank();
         result
     }
 
     fn sync(fake: &Fake, board: &mut Board) {
         sync_during(fake, board, |_| {}).unwrap();
+    }
+
+    fn id(board: &Board, title: &str) -> String {
+        let task = board.tasks.iter().find(|task| task.title == title).unwrap();
+        task.link.clone().unwrap().id
+    }
+
+    fn column(board: &Board, column: Column) -> Vec<&str> {
+        let tasks = board.tasks.iter().filter(|task| task.column == column);
+        tasks.map(|task| task.title.as_str()).collect()
+    }
+
+    /// Drops a task into a column at a row, like carrying it there.
+    fn carry(board: &mut Board, title: &str, to: Column, row: usize) {
+        let from = board.tasks.iter().position(|task| task.title == title);
+        let mut task = board.tasks.remove(from.unwrap());
+        task.column = to;
+        let peers = (board.tasks.iter().enumerate()).filter(|(_, task)| task.column == to);
+        let at = peers.map(|(index, _)| index).nth(row);
+        board.tasks.insert(at.unwrap_or(board.tasks.len()), task);
+        board.rank();
     }
 
     /// Settled means that another round has nothing to say.
@@ -1188,8 +1346,8 @@ mod tests {
             [
                 ("[API] fix login", Column::Going),
                 ("local", Column::Todo),
-                ("shipped", Column::Done),
                 ("from phone", Column::Todo),
+                ("shipped", Column::Done),
                 ("done today", Column::Done),
             ]
         );
@@ -1197,15 +1355,22 @@ mod tests {
         // Old completed todos are left alone, even one with the title of a local task.
         assert_eq!(
             fake.writes(),
-            ["create local", "create shipped", "update None Some(true)"]
+            [
+                r#"create {"title":"local","position":0}"#,
+                r#"create {"title":"shipped","position":-1048576}"#,
+                r#"update {"completed":true}"#
+            ]
         );
         assert_eq!(fake.titles().len(), 7);
+        // The twin was already in GOING here.
+        sync(&fake, &mut board);
+        assert_eq!(fake.writes(), [r#"update {"going":true}"#]);
         assert_settled(&fake, &mut board);
     }
 
     #[test]
-    fn remote_changes_arrive_and_going_stays_local() {
-        let fake = Fake::default();
+    fn old_servers_sync_titles_and_completion_only() {
+        let fake = Fake::old();
         let mut board = board(&[("a", Column::Going), ("b", Column::Todo)]);
         sync(&fake, &mut board);
         let id = board.tasks[0].link.clone().unwrap().id;
@@ -1226,9 +1391,16 @@ mod tests {
         assert_eq!(board.tasks[0].done_at, None);
         assert_settled(&fake, &mut board);
 
-        // Moving between TODO and GOING is nobody else's business.
+        // Moving between TODO and GOING, or up and down, is nobody else's business.
         board.tasks[0].column = Column::Going;
         assert_settled(&fake, &mut board);
+        add(&mut board, "c", Column::Todo);
+        sync(&fake, &mut board);
+        board.tasks.reverse();
+        board.rank();
+        assert_settled(&fake, &mut board);
+        assert_eq!(column(&board, Column::Todo), ["c", "b"]);
+        assert!(!serde_json::to_string(&board).unwrap().contains("position"));
     }
 
     #[test]
@@ -1392,9 +1564,13 @@ mod tests {
         other.add("b", false, TODAY);
         board.bind_server("https://other.example.workers.dev");
         assert!(board.tombstones().is_empty());
+        assert_eq!(board.tasks[0].position, None);
         sync(&other, &mut board);
         assert_eq!(shown(&board), [("a", Column::Going), ("b", Column::Todo)]);
-        assert_eq!(other.writes(), ["create a"]);
+        assert_eq!(
+            other.writes(),
+            [r#"create {"title":"a","going":true,"position":2097152}"#]
+        );
         assert_eq!(fake.titles().len(), 2);
     }
 
@@ -1460,19 +1636,14 @@ mod tests {
             fn get(&self, id: &str) -> Result<Option<Record>, ApiError> {
                 self.0.get(id)
             }
-            fn create(&self, title: &str) -> Result<Record, ApiError> {
-                match title {
-                    "bad" => Err(ApiError::Status(400)),
-                    _ => self.0.create(title),
+            fn create(&self, todo: &Edit) -> Result<Record, ApiError> {
+                match todo.title.as_deref() {
+                    Some("bad") => Err(ApiError::Status(400)),
+                    _ => self.0.create(todo),
                 }
             }
-            fn update(
-                &self,
-                id: &str,
-                title: Option<&str>,
-                completed: Option<bool>,
-            ) -> Result<Option<Record>, ApiError> {
-                self.0.update(id, title, completed)
+            fn update(&self, id: &str, edit: &Edit) -> Result<Option<Record>, ApiError> {
+                self.0.update(id, edit)
             }
             fn delete(&self, id: &str) -> Result<(), ApiError> {
                 self.0.delete(id)
@@ -1486,14 +1657,387 @@ mod tests {
     }
 
     #[test]
+    fn going_syncs_both_ways() {
+        let fake = Fake::default();
+        let mut board = board(&[("a", Column::Going), ("b", Column::Todo)]);
+        sync(&fake, &mut board);
+        assert_settled(&fake, &mut board);
+        assert_eq!(fake.column(Column::Going), ["a"]);
+
+        carry(&mut board, "b", Column::Going, 1);
+        assert!(has_unsent(&board));
+        sync(&fake, &mut board);
+        assert_eq!(fake.writes(), [r#"update {"going":true}"#]);
+        assert_settled(&fake, &mut board);
+
+        let set = |id: &str, completed, going| {
+            let edit = Edit {
+                completed: Some(completed),
+                going: Some(going),
+                ..Edit::default()
+            };
+            fake.patch(id, edit);
+        };
+        let (a, b) = (id(&board, "a"), id(&board, "b"));
+        set(&a, false, false);
+        set(&b, true, true);
+        sync(&fake, &mut board);
+        assert_eq!(shown(&board), [("a", Column::Todo), ("b", Column::Done)]);
+        assert_eq!(board.tasks[1].done_at, parse_utc(TODAY));
+
+        // Reopened straight into GOING.
+        set(&b, false, true);
+        sync(&fake, &mut board);
+        assert_eq!(column(&board, Column::Going), ["b"]);
+        assert_eq!(board.tasks[1].done_at, None);
+        assert_settled(&fake, &mut board);
+    }
+
+    /// Where a task ends up when both sides move it between two rounds.
+    #[test]
+    fn column_conflicts() {
+        use Column::{Done, Going, Todo};
+        for (before, here, there, after) in [
+            (Todo, Going, Done, Done),
+            (Going, Todo, Done, Done),
+            (Going, Going, Done, Done),
+            (Going, Done, Todo, Done),
+            (Todo, Done, Going, Done),
+            (Done, Going, Done, Going),
+            (Done, Todo, Going, Going),
+            (Done, Done, Todo, Todo),
+            (Done, Done, Going, Going),
+            (Done, Going, Todo, Going),
+            (Going, Todo, Going, Todo),
+            (Todo, Todo, Going, Going),
+        ] {
+            let there = Edit {
+                completed: Some(there == Done),
+                going: Some(there == Going),
+                ..Edit::default()
+            };
+            let case = format!("{before:?}: {here:?} here, {there:?} there");
+            let fake = Fake::default();
+            let mut board = board(&[("a", before)]);
+            sync(&fake, &mut board);
+            assert_settled(&fake, &mut board);
+            fake.patch(&id(&board, "a"), there);
+            carry(&mut board, "a", here, 0);
+            sync(&fake, &mut board);
+            assert_eq!(shown(&board), [("a", after)], "{case}");
+            assert_eq!(fake.column(after), ["a"], "{case}");
+            assert_settled(&fake, &mut board);
+        }
+    }
+
+    #[test]
+    fn column_moves_during_a_round_survive_it() {
+        let fake = Fake::default();
+        let mut board = board(&[("a", Column::Going)]);
+        sync(&fake, &mut board);
+        fake.writes();
+
+        // There and back between two rounds is no change.
+        carry(&mut board, "a", Column::Done, 0);
+        carry(&mut board, "a", Column::Going, 0);
+        assert_settled(&fake, &mut board);
+
+        // There while a round starts, and back while it runs.
+        carry(&mut board, "a", Column::Done, 0);
+        let back = |board: &mut Board| carry(board, "a", Column::Going, 0);
+        sync_during(&fake, &mut board, back).unwrap();
+        assert_eq!(fake.column(Column::Done), ["a"]);
+        assert_eq!(shown(&board), [("a", Column::Going)]);
+        sync(&fake, &mut board);
+        assert_eq!(
+            fake.writes(),
+            [
+                r#"update {"completed":true}"#,
+                r#"update {"completed":false,"going":true}"#
+            ]
+        );
+        assert_settled(&fake, &mut board);
+    }
+
+    #[test]
+    fn one_move_is_one_request() {
+        let fake = Fake::default();
+        let titles = ["a", "b", "c", "d", "e"].map(|title| (title, Column::Todo));
+        let mut board = board(&titles);
+        sync(&fake, &mut board);
+        assert_settled(&fake, &mut board);
+        assert_eq!(fake.column(Column::Todo), ["a", "b", "c", "d", "e"]);
+
+        for (title, to, row) in [
+            ("e", Column::Todo, 0),
+            ("a", Column::Todo, 4),
+            ("c", Column::Todo, 1),
+            ("b", Column::Going, 0),
+            ("d", Column::Going, 0),
+            ("a", Column::Going, 1),
+            ("d", Column::Done, 0),
+            ("a", Column::Done, 0),
+            ("a", Column::Todo, 1),
+        ] {
+            carry(&mut board, title, to, row);
+            sync(&fake, &mut board);
+            assert_eq!(fake.writes().len(), 1, "{title} to {to:?} {row}");
+            assert_eq!(fake.column(to), column(&board, to));
+            assert_eq!(fake.column(to)[row.min(fake.column(to).len() - 1)], title);
+            assert_settled(&fake, &mut board);
+        }
+
+        // Always into the same gap, until it is used up and the column is numbered anew.
+        let mut busiest = 0;
+        for turn in 0..30 {
+            let last = column(&board, Column::Todo).pop().unwrap().to_string();
+            carry(&mut board, &last, Column::Todo, 1);
+            sync(&fake, &mut board);
+            let writes = fake.writes().len();
+            assert!(writes == 1 || turn > 10, "{writes} writes in turn {turn}");
+            busiest = busiest.max(writes);
+            assert_eq!(fake.column(Column::Todo), column(&board, Column::Todo));
+            assert_settled(&fake, &mut board);
+        }
+        assert_eq!(busiest, column(&board, Column::Todo).len());
+    }
+
+    #[test]
+    fn remote_order_arrives_and_ties_go_by_id() {
+        let fake = Fake::default();
+        let mut board = board(&[
+            ("a", Column::Todo),
+            ("b", Column::Todo),
+            ("c", Column::Todo),
+        ]);
+        sync(&fake, &mut board);
+        let ids = ["a", "b", "c"].map(|title| id(&board, title));
+        let set = |index: usize, position| {
+            let edit = Edit {
+                position: Some(position),
+                ..Edit::default()
+            };
+            fake.patch(&ids[index], edit);
+        };
+        set(2, -5);
+        sync(&fake, &mut board);
+        assert_eq!(column(&board, Column::Todo), ["c", "a", "b"]);
+        assert_settled(&fake, &mut board);
+
+        (0..3).for_each(|index| set(index, 7));
+        sync(&fake, &mut board);
+        assert_eq!(fake.column(Column::Todo), column(&board, Column::Todo));
+        assert_settled(&fake, &mut board);
+
+        // A tie has no room for a third, so the new order gets new numbers.
+        board.tasks.rotate_left(1);
+        let order: Vec<_> = (board.tasks.iter().map(|task| task.title.clone())).collect();
+        board.rank();
+        sync(&fake, &mut board);
+        assert_eq!(fake.column(Column::Todo), order);
+        assert_settled(&fake, &mut board);
+
+        // Moved on both sides: the unsent move wins, the other task follows.
+        let last = column(&board, Column::Todo)[2].to_string();
+        carry(&mut board, &last, Column::Todo, 0);
+        let index = |title: &str| ["a", "b", "c"].iter().position(|t| *t == title).unwrap();
+        set(index(&last), STEP * 50);
+        set(index(&order[0]), STEP * 40);
+        sync(&fake, &mut board);
+        let expected = [&order[2], &order[1], &order[0]];
+        assert_eq!(column(&board, Column::Todo), expected);
+        assert_eq!(fake.column(Column::Todo), column(&board, Column::Todo));
+        assert_settled(&fake, &mut board);
+    }
+
+    #[test]
+    fn a_linked_board_meets_the_upgraded_server() {
+        // Written before `going` and `position` existed.
+        let fake = Fake::old();
+        let ids = ["a", "b", "c", "d"].map(|title| fake.add(title, false, TODAY));
+        let task = |index: usize, title: &str, column: &str| {
+            let link = &ids[index];
+            format!(
+                r#"{{"id":{},"title":"{title}","column":"{column}","link":{{"id":"{link}","title":"{title}","completed":false}}}}"#,
+                index + 1
+            )
+        };
+        let json = format!(
+            r#"{{"tasks":[{},{},{},{}],"next_id":5,"project_colors":{{}},"sync":{{"server":"{URL}"}}}}"#,
+            task(2, "c", "todo"),
+            task(3, "d", "going"),
+            task(0, "a", "todo"),
+            task(1, "b", "todo"),
+        );
+        let mut board: Board = serde_json::from_str(&json).unwrap();
+        board.bind_server(URL);
+        assert_settled(&fake, &mut board);
+        assert_eq!(serde_json::to_string(&board).unwrap(), json);
+
+        // Someone adds and starts tasks before this board gets to see the new server.
+        fake.state().old = false;
+        fake.add("phone", false, TODAY);
+        let going = Some(true);
+        fake.patch(
+            &ids[1],
+            Edit {
+                going,
+                ..Edit::default()
+            },
+        );
+        assert!(!has_unsent(&board));
+        sync(&fake, &mut board);
+        assert_eq!(fake.writes(), [r#"update {"going":true}"#]);
+        assert_eq!(column(&board, Column::Todo), ["c", "a", "phone"]);
+        let mut started = column(&board, Column::Going);
+        started.sort();
+        assert_eq!(started, ["b", "d"]);
+
+        // The order here wins, at the price of one position.
+        sync(&fake, &mut board);
+        assert_eq!(fake.writes().len(), 1);
+        for each in Column::ALL {
+            assert_eq!(fake.column(each), column(&board, each));
+        }
+        assert_settled(&fake, &mut board);
+
+        // And back: the old server is left alone again.
+        fake.state().old = true;
+        sync(&fake, &mut board);
+        carry(&mut board, "c", Column::Going, 0);
+        assert_settled(&fake, &mut board);
+    }
+
+    #[test]
+    fn twins_started_on_either_side_are_going() {
+        let fake = Fake::default();
+        let ids = ["a", "b", "x"].map(|title| fake.add(title, false, TODAY));
+        for id in &ids[1..] {
+            let going = Some(true);
+            fake.patch(
+                id,
+                Edit {
+                    going,
+                    ..Edit::default()
+                },
+            );
+        }
+        let mut board = board(&[
+            ("x", Column::Todo),
+            ("b", Column::Todo),
+            ("x", Column::Going),
+            ("a", Column::Going),
+        ]);
+        sync(&fake, &mut board);
+        sync(&fake, &mut board);
+        assert_eq!(column(&board, Column::Todo), ["x"]);
+        assert_eq!(column(&board, Column::Going).len(), 3);
+        assert_eq!(fake.titles().len(), 4);
+        for each in Column::ALL {
+            assert_eq!(fake.column(each), column(&board, each));
+        }
+        assert_settled(&fake, &mut board);
+    }
+
+    #[test]
+    fn a_lost_create_response_keeps_column_and_order() {
+        let fake = Fake::default();
+        let mut board = board(&[("a", Column::Todo), ("b", Column::Going)]);
+        sync(&fake, &mut board);
+        add(&mut board, "c", Column::Going);
+        carry(&mut board, "c", Column::Going, 0);
+        round(&fake, board.clone(), now(), &mut |_| {}).unwrap();
+        assert_eq!(fake.column(Column::Going), ["c", "b"]);
+        sync(&fake, &mut board);
+        assert_eq!(column(&board, Column::Going), ["c", "b"]);
+        assert_eq!(fake.titles().len(), 3);
+        assert_settled(&fake, &mut board);
+    }
+
+    #[test]
+    fn deletions_beat_a_new_order_but_not_a_new_column() {
+        let fake = Fake::default();
+        let titles = ["a", "b", "c"].map(|title| (title, Column::Todo));
+        let mut board = board(&titles);
+        sync(&fake, &mut board);
+        fake.remove(&id(&board, "b"));
+        fake.remove(&id(&board, "c"));
+        carry(&mut board, "c", Column::Todo, 0);
+        carry(&mut board, "b", Column::Going, 0);
+        sync(&fake, &mut board);
+        sync(&fake, &mut board);
+        assert_eq!(shown(&board), [("a", Column::Todo), ("b", Column::Going)]);
+        assert_eq!(fake.column(Column::Going), ["b"]);
+        assert_settled(&fake, &mut board);
+
+        // Cleaned up here, but reopened into GOING elsewhere.
+        carry(&mut board, "a", Column::Done, 0);
+        sync(&fake, &mut board);
+        let reopened = Edit {
+            completed: Some(false),
+            going: Some(true),
+            ..Edit::default()
+        };
+        fake.patch(&id(&board, "a"), reopened);
+        board.remove(1);
+        sync(&fake, &mut board);
+        assert_eq!(column(&board, Column::Going), fake.column(Column::Going));
+        assert_eq!(column(&board, Column::Going).len(), 2);
+        assert_settled(&fake, &mut board);
+    }
+
+    #[test]
+    fn a_server_that_keeps_its_own_values_is_not_asked_twice() {
+        /// Accepts every edit, but ignores the new fields.
+        struct Stubborn(Fake);
+        impl Api for Stubborn {
+            fn list(&self) -> Result<Vec<Record>, ApiError> {
+                self.0.list()
+            }
+            fn get(&self, id: &str) -> Result<Option<Record>, ApiError> {
+                self.0.get(id)
+            }
+            fn create(&self, todo: &Edit) -> Result<Record, ApiError> {
+                self.0.create(todo)
+            }
+            fn update(&self, id: &str, edit: &Edit) -> Result<Option<Record>, ApiError> {
+                self.0.check("update", edit)?;
+                self.0.get(id)
+            }
+            fn delete(&self, id: &str) -> Result<(), ApiError> {
+                self.0.delete(id)
+            }
+        }
+        let fake = Fake::default();
+        let mut board = board(&[("a", Column::Todo), ("b", Column::Todo)]);
+        sync(&fake, &mut board);
+        fake.writes();
+        carry(&mut board, "b", Column::Todo, 0);
+        carry(&mut board, "a", Column::Going, 0);
+        let copy = board.clone();
+        round(&Stubborn(fake.clone()), copy, now(), &mut |change| {
+            change.apply(&mut board, now());
+        })
+        .unwrap();
+        board.rank();
+        assert!(!fake.writes().is_empty());
+        assert_eq!(column(&board, Column::Todo), ["a", "b"]);
+        assert_settled(&fake, &mut board);
+    }
+
+    #[test]
     fn two_boards_editing_at_random_converge() {
         fn edit(board: &mut Board, dice: &mut impl FnMut(usize) -> usize) {
             let count = board.tasks.len();
-            match dice(5) {
+            match dice(8) {
                 0 | 1 => add(board, ["x", "[p] y", "z"][dice(3)], Column::ALL[dice(3)]),
                 _ if count == 0 => {}
                 2 => board.remove(board.tasks[dice(count)].id),
                 3 => board.tasks[dice(count)].column = Column::ALL[dice(3)],
+                4..=6 => {
+                    let title = board.tasks[dice(count)].title.clone();
+                    carry(board, &title, Column::ALL[dice(3)], dice(count));
+                }
                 _ => board.tasks[dice(count)].title = format!("t{}", dice(4)),
             }
         }
@@ -1505,9 +2049,27 @@ mod tests {
                     .wrapping_add(1);
                 (state >> 33) as usize % sides
             };
+            // Some servers are old, and some of those get upgraded halfway.
             let fake = Fake::default();
+            fake.state().old = seed % 4 > 1;
+            fake.state().trickle = seed % 8 > 3;
             let mut boards = [board(&[]), board(&[])];
-            for _ in 0..30 {
+            for step in 0..30 {
+                if step == 15 && seed % 4 == 2 {
+                    fake.state().old = false;
+                }
+                // The other app, which likes to put tasks in the same place.
+                let todos = fake.state().todos.len();
+                if todos > 0 && !fake.state().old && dice(3) == 0 {
+                    let id = fake.state().todos[dice(todos)].id.clone();
+                    let edit = Edit {
+                        completed: (dice(3) == 0).then_some(dice(2) == 0),
+                        going: (dice(2) == 0).then_some(dice(2) == 0),
+                        position: (dice(2) == 0).then_some(STEP + dice(3) as i64),
+                        title: None,
+                    };
+                    fake.patch(&id, edit);
+                }
                 let board = &mut boards[dice(2)];
                 edit(board, &mut dice);
                 match dice(3) {
@@ -1525,6 +2087,17 @@ mod tests {
                     .collect();
                 titles.sort();
                 assert_eq!(titles, fake.titles(), "seed {seed}");
+                if !fake.state().old {
+                    for each in Column::ALL {
+                        let titles: Vec<_> = (fake.column(each).iter())
+                            .map(|title| canonical_title(title))
+                            .collect();
+                        let shown: Vec<_> = (column(board, each).into_iter())
+                            .map(canonical_title)
+                            .collect();
+                        assert_eq!(shown, titles, "seed {seed}");
+                    }
+                }
                 assert_settled(&fake, board);
             }
         }
@@ -1639,6 +2212,56 @@ mod tests {
         assert!(!has_unsent(&app.board));
         assert_eq!(fake.titles().len(), 3);
         assert_eq!(Board::load(&path).unwrap().tasks.len(), 3);
+    }
+
+    #[test]
+    fn a_new_order_keeps_the_selection_and_waits_for_the_drop() {
+        let fake = Fake::default();
+        let titles = ["a", "b", "c"].map(|title| (title, Column::Todo));
+        let (mut app, path) = app(&fake, board(&titles));
+        sync_app(&mut app);
+        sync_app(&mut app);
+        fake.writes();
+        let [b, c] = ["b", "c"].map(|title| id(&app.board, title));
+        let set = |id: &str, position| {
+            let edit = Edit {
+                position: Some(position),
+                ..Edit::default()
+            };
+            fake.patch(id, edit);
+        };
+        set(&c, -1);
+        sync_app(&mut app);
+        assert_eq!(column(&app.board, Column::Todo), ["c", "a", "b"]);
+        assert_eq!(app.selected_task().unwrap().title, "a");
+        assert_eq!(app.rows[0], 1);
+
+        // Nothing moves while "a" is carried around, and dropping it is one request.
+        set(&b, -2);
+        fake.state().delay = Duration::from_millis(5);
+        app.sync.as_mut().unwrap().next_at = Instant::now();
+        app.sync_tick();
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Up);
+        run_until(&mut app, |app| !app.sync.as_ref().unwrap().busy);
+        assert_eq!(column(&app.board, Column::Todo), ["a", "c", "b"]);
+        press(&mut app, KeyCode::Enter);
+        app.sync_tick();
+        sync_app(&mut app);
+        assert_eq!(app.selected_task().unwrap().title, "a");
+        assert_eq!(fake.writes().len(), 1);
+        assert!(!has_unsent(&app.board));
+        let saved = Board::load(&path).unwrap();
+        for board in [&app.board, &saved] {
+            assert_eq!(column(board, Column::Todo), fake.column(Column::Todo));
+        }
+
+        // The order in the file counts, even if its positions disagree after a crash.
+        app.board.tasks.swap(0, 1);
+        app.board.save(&path).unwrap();
+        assert!(has_unsent(&Board::load(&path).unwrap()));
     }
 
     #[test]
@@ -1851,10 +2474,25 @@ mod tests {
         assert_eq!(listed, ["a", "b2", "c"]);
         requests.lock().unwrap().clear();
 
-        assert_eq!(api.create("say \"hi\"").unwrap().id, id(4));
-        let updated = api.update(&id(1), Some("a2"), None).unwrap().unwrap();
+        let new = Edit {
+            title: Some("say \"hi\"".to_string()),
+            ..Edit::default()
+        };
+        assert_eq!(api.create(&new).unwrap().id, id(4));
+        let rename = Edit {
+            title: Some("a2".to_string()),
+            ..Edit::default()
+        };
+        let updated = api.update(&id(1), &rename).unwrap().unwrap();
         assert_eq!(updated.title, "a2");
-        assert_eq!(api.update(&id(9), None, Some(true)), Ok(None));
+        assert_eq!((updated.going, updated.position), (None, None));
+        let rest = Edit {
+            completed: Some(true),
+            going: Some(false),
+            position: Some(-5),
+            title: None,
+        };
+        assert_eq!(api.update(&id(9), &rest), Ok(None));
         assert_eq!(api.get(&id(9)), Ok(None));
         assert_eq!(api.get(&id(8)), Err(ApiError::Status(404)));
         assert_eq!(api.delete(&id(1)), Ok(()));
@@ -1866,7 +2504,10 @@ mod tests {
             [
                 r#"POST /api/todos {"title":"say \"hi\""}"#.to_string(),
                 format!(r#"PATCH /api/todos/{} {{"title":"a2"}}"#, id(1)),
-                format!(r#"PATCH /api/todos/{} {{"completed":true}}"#, id(9)),
+                format!(
+                    r#"PATCH /api/todos/{} {{"completed":true,"going":false,"position":-5}}"#,
+                    id(9)
+                ),
             ]
         );
     }
