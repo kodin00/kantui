@@ -52,3 +52,8 @@ jobs:
         with:
           tool: cross
       - run: cross build --locked --target ${{ matrix.target }}
+        env:
+          CROSS_BUILD_ENV_PASSTHROUGH: KANTUI_RELEASE
+          KANTUI_RELEASE: v0.0.0-ci-check
+      - name: Check the embedded release tag
+        run: grep -aqF v0.0.0-ci-check target/${{ matrix.target }}/debug/kantui

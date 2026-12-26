@@ -8,6 +8,7 @@ mod fire;
 mod model;
 mod sync;
 mod ui;
+mod update;
 
 use anyhow::{Context, Result};
 use app::App;
@@ -32,6 +33,8 @@ const SYNC_ON_QUIT: Duration = Duration::from_secs(3);
 const USAGE: &str = "\
 Usage:
   kantui               open the board
+  kantui update        install the latest release
+  kantui version       show the installed version
   kantui sync setup    sync the board with a todo Worker
   kantui sync status   show where it syncs to
   kantui sync off      stop syncing and keep the tasks";
@@ -77,6 +80,11 @@ fn main() -> Result<()> {
     let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     match args[..] {
         [] => open_board(),
+        ["update"] => update::update(),
+        ["version" | "-V" | "--version"] => {
+            println!("kantui {}", update::version());
+            Ok(())
+        }
         ["sync", "setup"] => sync::setup(),
         ["sync", "status"] => sync::status(),
         ["sync", "off"] => sync::off(),

@@ -40,7 +40,15 @@ else
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+new="$dest/.kantui.new.$$"
+trap 'rm -rf "$tmp" "$new"' EXIT
+trap 'exit 1' INT TERM
+
+mkdir -p "$dest"
+if [ ! -w "$dest" ]; then
+  echo "kantui: no permission to write to $dest, try again with sudo" >&2
+  exit 1
+fi
 
 echo "kantui: downloading ${target} build"
 curl -fsSL "$url" -o "$tmp/$asset"
@@ -58,8 +66,9 @@ if [ "$expected" != "$actual" ]; then
 fi
 
 tar -xzf "$tmp/$asset" -C "$tmp"
-mkdir -p "$dest"
-install -m 755 "$tmp/kantui" "$dest/kantui"
+# Renamed into place, so a failed copy never leaves a broken kantui behind.
+install -m 755 "$tmp/kantui" "$new"
+mv -f "$new" "$dest/kantui"
 
 echo "kantui: installed to $dest/kantui"
 case ":$PATH:" in
