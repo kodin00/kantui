@@ -51,12 +51,23 @@ jobs:
 
       - name: Build
         shell: bash
+        env:
+          CROSS_BUILD_ENV_PASSTHROUGH: KANTUI_RELEASE
         run: |
+          # `kantui update` compares this with the latest tag; must match the publish job.
+          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
+          export KANTUI_RELEASE="v${version}-build.${GITHUB_RUN_NUMBER}"
           if [ "${{ matrix.cross }}" = "true" ]; then
             cross build --release --locked --target ${{ matrix.target }}
           else
             cargo build --release --locked --target ${{ matrix.target }}
           fi
+
+      - name: Check the embedded release tag
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
+          grep -aqF "v${version}-build.${GITHUB_RUN_NUMBER}" "target/${{ matrix.target }}/release/kantui"
 
       - name: Package
         shell: bash

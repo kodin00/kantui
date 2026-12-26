@@ -14,6 +14,14 @@ curl -fsSL https://raw.githubusercontent.com/kodin00/kantui/master/install.sh | 
 
 The binary goes to `/usr/local/bin` if writable, otherwise `~/.local/bin`. Set `KANTUI_INSTALL_DIR` to choose another folder.
 
+## Update
+
+```sh
+kantui update
+```
+
+It replaces the installed binary with the latest release, or does nothing if you already have it. `kantui version` shows what is installed.
+
 ## Build from source
 
 ```sh
