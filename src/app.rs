@@ -1,4 +1,4 @@
-use crate::model::{normalize_task_title, project_from_title, Board, Column, Rgb, Task};
+use crate::model::{normalize_task_title, project_from_title, unix_now, Board, Column, Rgb, Task};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 
@@ -335,6 +335,7 @@ impl App {
                     id,
                     title,
                     column: Column::from_index(self.column),
+                    ..Task::default()
                 });
                 self.notice = Some(format!(
                     "task added to {}",
@@ -362,6 +363,30 @@ impl App {
         self.persist();
     }
 
+    /// Drops tasks that have sat in DONE for a day. Waits while a dialog is open or a
+    /// task is being carried, so nothing disappears from under the cursor.
+    pub fn clean_done(&mut self, now: u64) {
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let stamped = self.board.stamp_done(now);
+        let selected = self.selected_task().map(|task| task.id);
+        let cleaned = self.board.take_expired(now).len();
+        if cleaned > 0 {
+            let row = self
+                .column_tasks(self.column)
+                .position(|task| Some(task.id) == selected);
+            if let Some(row) = row {
+                self.rows[self.column] = row;
+            }
+            self.clamp_rows();
+            self.notice = Some(format!("cleaned {cleaned} done"));
+        }
+        if stamped || cleaned > 0 {
+            self.persist();
+        }
+    }
+
     fn clamp_rows(&mut self) {
         for column in 0..3 {
             let count = self.column_tasks(column).count();
@@ -370,6 +395,7 @@ impl App {
     }
 
     fn persist(&mut self) {
+        self.board.stamp_done(unix_now());
         if let Err(error) = self.board.save(&self.data_path) {
             self.notice = Some(format!("could not save board: {error:#}"));
         }
@@ -408,6 +434,7 @@ fn delete_char_at(input: &mut String, cursor: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::DONE_TTL_SECS;
 
     fn app() -> App {
         let dir = std::env::temp_dir().join(format!("kantui-test-{}", std::process::id()));
@@ -463,5 +490,29 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.column_tasks(0).count(), 0);
         assert!(app.board.project_colors.is_empty());
+    }
+
+    #[test]
+    fn cleaning_done_keeps_the_selection_and_waits_for_dialogs() {
+        let mut app = app();
+        for (id, done_at) in [(1, 0), (2, 500)] {
+            app.board.tasks.push(Task {
+                id,
+                title: format!("task {id}"),
+                column: Column::Done,
+                done_at: Some(done_at),
+            });
+        }
+        app.column = 2;
+        app.rows[2] = 1;
+
+        press(&mut app, KeyCode::Tab);
+        app.clean_done(DONE_TTL_SECS);
+        assert_eq!(app.board.tasks.len(), 2);
+        press(&mut app, KeyCode::Esc);
+
+        app.clean_done(DONE_TTL_SECS);
+        assert_eq!(app.board.tasks.len(), 1);
+        assert_eq!(app.selected_task().unwrap().id, 2);
     }
 }

@@ -35,6 +35,10 @@ Kantui saves the board automatically as JSON in the platform's user data directo
 | `Backspace` / `Delete` | Delete the selected task (`Enter` confirms, `Esc` keeps it) |
 | `Esc` | Quit (or cancel whatever dialog is open) |
 
+## Done tasks
+
+Tasks are deleted automatically once they have been in DONE for a day. Moving a task out of DONE resets its clock.
+
 ## Projects
 
 Start a task title with a tag and it belongs to that project:

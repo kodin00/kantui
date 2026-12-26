@@ -975,6 +975,7 @@ mod tests {
                 id: id as u64 + 1,
                 title: title.to_string(),
                 column: *column,
+                ..Task::default()
             });
         }
         board.sync_projects();

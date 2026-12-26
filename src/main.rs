@@ -4,6 +4,7 @@
 compile_error!("Kantui supports macOS and Linux only.");
 
 mod app;
+mod fire;
 mod model;
 mod ui;
 
@@ -14,7 +15,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use model::Board;
+use model::{unix_now, Board};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::{
     io::{self, Stdout},
@@ -86,6 +87,7 @@ fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut App) -> Resu
     let start = Instant::now();
     loop {
         app.tick = (start.elapsed().as_millis() / FRAME_MS) as u64;
+        app.clean_done(unix_now());
         terminal.draw(|frame| ui::draw(frame, app))?;
         if app.quit {
             break;
